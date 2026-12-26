@@ -14,8 +14,8 @@ use mod_api::*;
 
 /// 可堆叠物品：按住多少 tick 才算长按、开始补量（20 tick = 1 秒，8 tick ≈ 0.4 秒）。
 const HOLD_STACKABLE: u64 = 8;
-/// 只能叠一个的物品（护甲、武器、盾牌）：0.1 秒就到手。
-const HOLD_SINGLE: u64 = 2;
+/// 只能叠一个的物品（护甲、武器、盾牌）不走长按：点一下就有一个进背包。
+static SINGLE_TAP: Mutex<Option<ItemKey>> = Mutex::new(None);
 /// 补量速度：每 tick 加 8 个“五分之一个”，平均每 tick 1.6 个 —— 40 tick（2 秒）凑满 64。
 const RATE_STEP: u32 = 8;
 const RATE_DIV: u32 = 5;
@@ -111,12 +111,17 @@ impl Hooks for BulkTakeMod {
         if id == "creative" {
             let Some(item) = host.screen_hovered_item() else { return Flow::Continue };
             let cap = host.max_stack_size(item).unwrap_or(64).max(1);
-            let hold_ticks = if cap <= 1 { HOLD_SINGLE } else { HOLD_STACKABLE };
+            if cap <= 1 {
+                // 只能叠一个的东西：点一下就给一个进背包，不用按住等。
+                *SINGLE_TAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(item);
+                *lock() = None;
+                return Flow::Continue;
+            }
             *lock() = Some(Hold {
                 slot: None,
                 creative: Some(item),
                 start: now,
-                hold_ticks,
+                hold_ticks: HOLD_STACKABLE,
                 given: 0,
                 acc: 0,
             });
@@ -152,6 +157,14 @@ impl Hooks for BulkTakeMod {
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
         let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+        // 只能叠一个的物品：点一下的那一个，下一 tick 直接进背包。
+        let tap = SINGLE_TAP.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(item) = tap {
+            if screen_is(host, "creative") {
+                let _ = host.give(item, 1);
+                pickup_sound(host);
+            }
+        }
         let mut guard = lock();
         let Some(hold) = guard.as_mut() else { return };
         if now.wrapping_sub(hold.start) < hold.hold_ticks {
