@@ -1,10 +1,10 @@
-//! 长按整叠（bulk_take）：物品格上长按一下，把这一整叠一次拿到手上。
+//! 长按整叠（bulk_take）：物品格上长按一下，把这一整叠拿到手上。
 //!
-//! 不拦截、不取消任何原有点击：短按还是原来的取一个/取一半；按住超过 400 毫秒才补动作。
+//! 不拦截、不取消原有点击（短按还是原版的取一个/取一半），只是按住够久时补动作：
 //! - 容器/背包界面（`inventory`）：补一次原版「左键拿整叠」，走原版菜单点击，整叠一次到手。
 //! - 创造模式物品栏（`creative`）：原版点一下只给一个，长按后按原版创造模式发物品的规矩
-//!   （`ServerboundSetCreativeModeSlot`）每 tick 补 1 到 2 个，约 2 秒凑满一整叠；护甲、
-//!   武器这类只能叠 1 个的物品按住到手即停。
+//!   （`ServerboundSetCreativeModeSlot`）逐 tick 补量：能叠一叠的物品 0.4 秒后开始补、
+//!   约 2 秒凑满一叠；护甲、武器这类只能叠 1 个的 0.1 秒就到手。每补一次播一次原版拾取音效。
 //! 纯客户端，联机安全。
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,24 +12,31 @@ use std::sync::Mutex;
 
 use mod_api::*;
 
-/// 按住多少 tick 才算长按、开始补量（20 tick = 1 秒，这里 8 tick ≈ 400 毫秒）。
-const HOLD_TICKS: u64 = 8;
-/// 补量速度：每 tick 加 8 个“五分之一个”，也就是平均每 tick 1.6 个 ——
-/// 40 tick（2 秒）凑满 64 个。
+/// 可堆叠物品：按住多少 tick 才算长按、开始补量（20 tick = 1 秒，8 tick ≈ 0.4 秒）。
+const HOLD_STACKABLE: u64 = 8;
+/// 只能叠一个的物品（护甲、武器、盾牌）：0.1 秒就到手。
+const HOLD_SINGLE: u64 = 2;
+/// 补量速度：每 tick 加 8 个“五分之一个”，平均每 tick 1.6 个 —— 40 tick（2 秒）凑满 64。
 const RATE_STEP: u32 = 8;
 const RATE_DIV: u32 = 5;
 
-/// 一次按住：补哪个界面、容器的槽位下标、创造模式锁定的物品、进度。
+/// 一次按住。
 struct Hold {
+    /// 容器界面：要取整叠的槽位下标。
     slot: Option<usize>,
+    /// 创造模式：锁定的物品（手指挪开也不换）。
     creative: Option<ItemKey>,
     start: u64,
+    /// 这次按住要等够多少 tick 才动手。
+    hold_ticks: u64,
+    /// 这次已经补进去多少个。
     given: u32,
     acc: u32,
 }
 
 static HOLD: Mutex<Option<Hold>> = Mutex::new(None);
 static TICKS: AtomicU64 = AtomicU64::new(0);
+static SOUND_TICK: AtomicU64 = AtomicU64::new(0);
 
 fn lock() -> std::sync::MutexGuard<'static, Option<Hold>> {
     HOLD.lock().unwrap_or_else(|e| e.into_inner())
@@ -51,29 +58,39 @@ fn screen_is(host: &dyn ClientHost, want: &str) -> bool {
     host.observed_screen_id().is_some_and(|s| s.id == want)
 }
 
+/// 原版拾取音效（`entity.item.pickup`，音高像原版那样在 1.4~1.9 之间抖一点）。
+fn pickup_sound(host: &dyn ClientHost) {
+    let n = SOUND_TICK.fetch_add(1, Ordering::Relaxed);
+    let pitch = 1.4 + (n % 6) as f32 * 0.1;
+    let sound = SoundPlay::ui("minecraft:entity.item.pickup")
+        .with_volume(0.2)
+        .with_pitch(pitch);
+    let _ = host.play_local_sound(&sound, 0);
+}
+
 /// 容器/背包界面：把这一格整叠拿到手上。
 fn bulk_take(host: &mut dyn ClientHost, slot: usize) {
     let Some(menu) = local_menu(host) else { return };
-    // 槽里得真有东西（外层 None 表示槽位不存在或菜单失效）。
     let Some(Some(want)) = menu.slot(host, slot) else { return };
     if let Some(c) = menu.carried(host).flatten() {
         let same = want.same_item(&c);
-        // 手上已经是同类的整叠了，不再动它。
         if same && c.count() >= want.count() {
             return;
         }
-        // 手上有别的物品时不抢，免得把手上这叠换进箱子。
         if !same {
             return;
         }
     }
-    let _ = menu.click(
+    let sent = menu.click(
         host,
         &[MenuClick::Pickup {
             slot: Some(slot),
             button: MouseButton::Left,
         }],
     );
+    if sent {
+        pickup_sound(host);
+    }
 }
 
 #[derive(Default)]
@@ -92,12 +109,14 @@ impl Hooks for BulkTakeMod {
         let now = TICKS.load(Ordering::Relaxed);
         let id = event.screen.id;
         if id == "creative" {
-            // 创造模式物品栏：指到哪个物品格就直接问主机，不用自己算格子坐标。
             let Some(item) = host.screen_hovered_item() else { return Flow::Continue };
+            let cap = host.max_stack_size(item).unwrap_or(64).max(1);
+            let hold_ticks = if cap <= 1 { HOLD_SINGLE } else { HOLD_STACKABLE };
             *lock() = Some(Hold {
                 slot: None,
                 creative: Some(item),
                 start: now,
+                hold_ticks,
                 given: 0,
                 acc: 0,
             });
@@ -114,6 +133,7 @@ impl Hooks for BulkTakeMod {
             slot: Some(slot),
             creative: None,
             start: now,
+            hold_ticks: HOLD_STACKABLE,
             given: 0,
             acc: 0,
         });
@@ -125,7 +145,7 @@ impl Hooks for BulkTakeMod {
         _host: &dyn ClientHost,
         _event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
     ) -> Flow {
-        // 抬手就结束这次按住，短按什么都不做。
+        // 抬手就结束这次按住；短按完全交给原版。
         *lock() = None;
         Flow::Continue
     }
@@ -134,7 +154,7 @@ impl Hooks for BulkTakeMod {
         let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
         let mut guard = lock();
         let Some(hold) = guard.as_mut() else { return };
-        if now.wrapping_sub(hold.start) < HOLD_TICKS {
+        if now.wrapping_sub(hold.start) < hold.hold_ticks {
             return;
         }
         // 容器界面：整叠一次到手，做完就等抬手。
@@ -144,7 +164,6 @@ impl Hooks for BulkTakeMod {
             bulk_take(host, slot);
             return;
         }
-        // 创造模式：按节奏一点点补，够一整叠就停。
         let Some(item) = hold.creative else {
             *guard = None;
             return;
@@ -158,20 +177,23 @@ impl Hooks for BulkTakeMod {
             *guard = None;
             return;
         }
+        // 节奏：攒够五分之几个才给，一开始先给一个免得看着没反应。
         hold.acc += RATE_STEP;
         let mut step = hold.acc / RATE_DIV;
         hold.acc %= RATE_DIV;
-        // 一开始就至少补一个，否则慢节奏下看着像没反应。
         if step == 0 && hold.given == 0 {
             step = 1;
         }
         let step = step.min(cap - hold.given);
-        let done = hold.given + step >= cap;
-        hold.given += step;
-        drop(guard);
-        if step > 0 {
-            let _ = host.give(item, step);
+        if step == 0 {
+            *guard = None;
+            return;
         }
+        hold.given += step;
+        let done = hold.given >= cap;
+        drop(guard);
+        let _ = host.give(item, step);
+        pickup_sound(host);
         if done {
             *lock() = None;
         }
