@@ -1,6 +1,6 @@
 ﻿id = "bulk_take"
 name = "长按整叠"
-version = "1.0.0"
+version = "1.1.0"
 description = "容器和背包界面里长按物品格，一次把整叠物品拿到手上。"
 authors = ["NCLR mods"]
 api = "0.2"
@@ -8,5 +8,5 @@ side = "client"
 capabilities = ["registries"]
 
 [wasm]
-sha512 = "05b2263a532b5cae3a834f30738f8f020c8e3e33e0201de062b5bf838140cd2b4fbf202e7a5f4d4bb47a2f2d8643e331ef231e012024d419ad82824a4fd491cf"
+sha512 = "0e0dd312fd292ecb4baa1060e85bc8504ccc085083e4860f9973f97982c72b644fe2c781d53c90bf76351eb4d07036795c6c28cbc5822cf2c85b77b127136606"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
