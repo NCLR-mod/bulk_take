@@ -2,10 +2,11 @@
 //!
 //! 只动可堆叠物品，不碰单件物品：护甲、武器、盾牌这些叠不了的东西完全交给原版。
 //! - 容器/背包界面（`inventory`）：补一次原版「左键拿整叠」，走原版菜单点击，整叠一次到手。
-//! - 创造模式物品栏（`creative`）：原版点一下只给一个，长按后按原版创造模式发物品的规矩
+//! - 创造模式物品栏（`creative`）：只在物品/搜索页的展示格上长按才补量，按原版创造模式发物品的规矩
 //!   （`ServerboundSetCreativeModeSlot`）逐 tick 补量：0.4 秒后开始，每 tick 平均 1.6 个，
 //!   约 2 秒一叠；拿满一叠不会停，手一直按着就继续往背包别处堆。每补一次播一次拾取音效。
-//! `max_stack` 为 1 的物品不记录、不补量，短按长按都和原版一致。
+//!   创造模式里的“生存背包”页和快捷栏是自己的物品，不介入，避免复制或点一下多一件。
+//! `max_stack` 为 1 的物品（工具、武器、护甲等）在任何界面都不记录、不补量，短按长按都和原版一致。
 //! 纯客户端，联机安全。
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +58,17 @@ fn screen_is(host: &dyn ClientHost, want: &str) -> bool {
     host.observed_screen_id().is_some_and(|s| s.id == want)
 }
 
+/// 创造模式物品/搜索页（不是“生存背包”页）的展示格：5 行 9 列，位于窗口内 x 9..171、y 18..106。
+/// 创造界面的 `slots` 在物品页为 45 个展示格 + 9 个快捷栏 = 54，在生存背包页为 41。
+fn on_creative_palette(screen: &ScreenView<'_>) -> bool {
+    if screen.slots != 54 {
+        return false;
+    }
+    let x = screen.mouse[0] - screen.rect[0];
+    let y = screen.mouse[1] - screen.rect[1];
+    (8.0..=172.0).contains(&x) && (17.0..=107.0).contains(&y)
+}
+
 /// 原版拾取音效（`entity.item.pickup`，音高像原版那样在 1.4~1.9 之间抖一点）。
 fn pickup_sound(host: &dyn ClientHost) {
     let n = SOUND_TICK.fetch_add(1, Ordering::Relaxed);
@@ -102,14 +114,20 @@ impl Hooks for BulkTakeMod {
         host: &dyn ClientHost,
         event: &mut ScreenMouseButtonPressedPreEvent<'_>,
     ) -> Flow {
+        // 每次按下都先丢掉上一次没清掉的按住状态，避免旧状态串到下一次点击。
+        *lock() = None;
         if !matches!(event.button, 0 | 1) {
             return Flow::Continue;
         }
         let now = TICKS.load(Ordering::Relaxed);
         let id = event.screen.id;
         if id == "creative" {
+            // 只认创造模式“物品/搜索”页的展示格；创造界面里的生存背包、快捷栏不插手。
+            if !on_creative_palette(&event.screen) {
+                return Flow::Continue;
+            }
             let Some(item) = host.screen_hovered_item() else { return Flow::Continue };
-            // 只能叠一个的东西（护甲、武器、盾牌）一律不插手，走原版。
+            // 只能叠一个的东西（工具、护甲、武器、盾牌）一律不插手，走原版。
             if host.max_stack_size(item).unwrap_or(64) <= 1 {
                 return Flow::Continue;
             }
@@ -130,6 +148,11 @@ impl Hooks for BulkTakeMod {
         let Some(boxes) = menu.slot_boxes(host) else { return Flow::Continue };
         let [mx, my] = event.screen.mouse;
         let Some(slot) = hit(&boxes, mx, my) else { return Flow::Continue };
+        // 空格子或单件物品没有“整叠”可取，直接走原版点击。
+        let Some(Some(stack)) = menu.slot(host, slot) else { return Flow::Continue };
+        if host.max_stack_size(stack.item()).unwrap_or(64) <= 1 {
+            return Flow::Continue;
+        }
         *lock() = Some(Hold {
             slot: Some(slot),
             creative: None,
