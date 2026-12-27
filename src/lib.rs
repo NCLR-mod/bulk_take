@@ -1,10 +1,11 @@
-//! 长按整叠（bulk_take）：物品格上长按一下，把这一整叠拿到手上。
+//! 长按整叠（bulk_take）：物品格上长按一下，把物品一次一次拿到背包里。
 //!
-//! 不拦截、不取消原有点击（短按还是原版的取一个/取一半），只是按住够久时补动作：
+//! 只动可堆叠物品，不碰单件物品：护甲、武器、盾牌这些叠不了的东西完全交给原版。
 //! - 容器/背包界面（`inventory`）：补一次原版「左键拿整叠」，走原版菜单点击，整叠一次到手。
 //! - 创造模式物品栏（`creative`）：原版点一下只给一个，长按后按原版创造模式发物品的规矩
-//!   （`ServerboundSetCreativeModeSlot`）逐 tick 补量：能叠一叠的物品 0.4 秒后开始补、
-//!   约 2 秒凑满一叠；护甲、武器这类只能叠 1 个的 0.1 秒就到手。每补一次播一次原版拾取音效。
+//!   （`ServerboundSetCreativeModeSlot`）逐 tick 补量：0.4 秒后开始，每 tick 平均 1.6 个，
+//!   约 2 秒一叠；拿满一叠不会停，手一直按着就继续往背包别处堆。每补一次播一次拾取音效。
+//! `max_stack` 为 1 的物品不记录、不补量，短按长按都和原版一致。
 //! 纯客户端，联机安全。
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,8 +15,6 @@ use mod_api::*;
 
 /// 可堆叠物品：按住多少 tick 才算长按、开始补量（20 tick = 1 秒，8 tick ≈ 0.4 秒）。
 const HOLD_STACKABLE: u64 = 8;
-/// 只能叠一个的物品（护甲、武器、盾牌）不走长按：点一下就有一个进背包。
-static SINGLE_TAP: Mutex<Option<ItemKey>> = Mutex::new(None);
 /// 补量速度：每 tick 加 8 个“五分之一个”，平均每 tick 1.6 个 —— 40 tick（2 秒）凑满 64。
 const RATE_STEP: u32 = 8;
 const RATE_DIV: u32 = 5;
@@ -110,11 +109,8 @@ impl Hooks for BulkTakeMod {
         let id = event.screen.id;
         if id == "creative" {
             let Some(item) = host.screen_hovered_item() else { return Flow::Continue };
-            let cap = host.max_stack_size(item).unwrap_or(64).max(1);
-            if cap <= 1 {
-                // 只能叠一个的东西：点一下就给一个进背包，不用按住等。
-                *SINGLE_TAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(item);
-                *lock() = None;
+            // 只能叠一个的东西（护甲、武器、盾牌）一律不插手，走原版。
+            if host.max_stack_size(item).unwrap_or(64) <= 1 {
                 return Flow::Continue;
             }
             *lock() = Some(Hold {
@@ -157,14 +153,6 @@ impl Hooks for BulkTakeMod {
 
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
         let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-        // 只能叠一个的物品：点一下的那一个，下一 tick 直接进背包。
-        let tap = SINGLE_TAP.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(item) = tap {
-            if screen_is(host, "creative") {
-                let _ = host.give(item, 1);
-                pickup_sound(host);
-            }
-        }
         let mut guard = lock();
         let Some(hold) = guard.as_mut() else { return };
         if now.wrapping_sub(hold.start) < hold.hold_ticks {
@@ -185,11 +173,6 @@ impl Hooks for BulkTakeMod {
             *guard = None;
             return;
         }
-        let cap = host.max_stack_size(item).unwrap_or(64).max(1);
-        if hold.given >= cap {
-            *guard = None;
-            return;
-        }
         // 节奏：攒够五分之几个才给，一开始先给一个免得看着没反应。
         hold.acc += RATE_STEP;
         let mut step = hold.acc / RATE_DIV;
@@ -197,18 +180,12 @@ impl Hooks for BulkTakeMod {
         if step == 0 && hold.given == 0 {
             step = 1;
         }
-        let step = step.min(cap - hold.given);
         if step == 0 {
-            *guard = None;
             return;
         }
-        hold.given += step;
-        let done = hold.given >= cap;
+        hold.given = hold.given.saturating_add(step);
         drop(guard);
         let _ = host.give(item, step);
         pickup_sound(host);
-        if done {
-            *lock() = None;
-        }
     }
 }
