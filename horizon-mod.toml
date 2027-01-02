@@ -1,12 +1,12 @@
 id = "bulk_take"
 name = "长按整叠"
-version = "1.5.3"
-description = "长按取整叠；工作台和背包合成结果长按连续合成，持续按住自动把成品安全放进背包。"
+version = "1.5.4"
+description = "长按取整叠，配方书仅摆放材料，长按合成结果使用原生批量合成并自动补料。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
 capabilities = ["registries"]
 
 [wasm]
-sha512 = "4a38f015bb3bed3f7d1d51b804596dbea87a40e16be80d06d12727dac4c865d4e8776ba796696e541ae746fbf5947cfea3f1ba0c10a577cfdf977beb5e5e8a67"
+sha512 = "163b87471a03774c64c93d0ca436f1352791319d863456c99d9b34e1e71c70de8127acc84cbcfef58664336578845f194cfa1674cac7b8e823f638e41a90592b"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"
