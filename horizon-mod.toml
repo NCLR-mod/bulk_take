@@ -1,12 +1,12 @@
-﻿id = "bulk_take"
+id = "bulk_take"
 name = "长按整叠"
-version = "1.5.1"
-description = "容器和背包界面里长按物品格，一次把整叠物品拿到手上。"
+version = "1.5.2"
+description = "容器和背包界面里长按物品格，一次把整叠物品拿到手上；点击配方书里的配方，自动摆好材料并直接合成成品。"
 authors = ["NCLR mods"]
 api = "0.2"
 side = "client"
 capabilities = ["registries"]
 
 [wasm]
-sha512 = "06a76bdbf1acefa8f97779b2ff4eca21141d745b9bf3f64d5b2d85003d0beed29263ff34a5e06772570a0363ebafddb2917fc5c20008a8adf258189b7f255d7b"
+sha512 = "ae3b72f731b8388ab4d999f5267dfb1d460130b6b58b6c0957e6b67597f51ab5dfa594f2dd674519cff4de4ca2c30d221597d4ceefc88b1cb35af3546839c7ca"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

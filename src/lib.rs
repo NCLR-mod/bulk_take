@@ -6,6 +6,8 @@
 //!   （`ServerboundSetCreativeModeSlot`）逐 tick 补量：0.4 秒后开始，每 tick 平均 1.6 个，
 //!   约 2 秒一叠；拿满一叠不会停，手一直按着就继续往背包别处堆。每补一次播一次拾取音效。
 //!   创造模式里的“生存背包”页和快捷栏是自己的物品，不介入，避免复制或点一下多一件。
+//! - 配方书快捷合成：点击配方书里的配方，原版摆好材料后立刻平替原版「Shift 点击成品」取走结果；
+//!   普通点击合一份，Shift 点击一次摆满材料后把能合的份数全部合成。
 //! `max_stack` 为 1 的物品（工具、武器、护甲等）在任何界面都不记录、不补量，短按长按都和原版一致。
 //! 纯客户端，联机安全。
 
@@ -34,12 +36,88 @@ struct Hold {
     acc: u32,
 }
 
+/// 配方书面板位置（最近一次 `recipe_book_render` 给的 `[x, y, w, h]`，GUI 像素）及当时 tick。
+static BOOK_PANEL: Mutex<Option<([f32; 4], u64)>> = Mutex::new(None);
+/// 点了配方书里的配方后，等原版把材料摆进合成格再自动取走成品；记录点击时的 tick。
+static QUICK_CRAFT: Mutex<Option<u64>> = Mutex::new(None);
 static HOLD: Mutex<Option<Hold>> = Mutex::new(None);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static SOUND_TICK: AtomicU64 = AtomicU64::new(0);
 
+/// 面板位置多久内算“当前还开着”。
+const BOOK_FRESH_TICKS: u64 = 10;
+/// 点了配方后最多等多久让材料/成品出现（客户端预测或服务器回包）。
+const CRAFT_WAIT_TICKS: u64 = 60;
+
 fn lock() -> std::sync::MutexGuard<'static, Option<Hold>> {
     HOLD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn book_lock() -> std::sync::MutexGuard<'static, Option<([f32; 4], u64)>> {
+    BOOK_PANEL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn craft_lock() -> std::sync::MutexGuard<'static, Option<u64>> {
+    QUICK_CRAFT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn inside_rect(rect: [f32; 4], x: f32, y: f32) -> bool {
+    x >= rect[0] && x < rect[0] + rect[2] && y >= rect[1] && y < rect[1] + rect[3]
+}
+
+/// 当前打开的是带合成格的菜单时，返回结果槽位下标（背包 2×2 或工作台 3×3）。
+/// 熔炉等只有输出槽、没有合成格的菜单不算。
+fn craft_result_slot(host: &dyn ClientHost, menu: MenuRef) -> Option<usize> {
+    let kinds = menu.slot_kinds(host)?;
+    let mut result = None;
+    let mut has_grid = false;
+    for (i, kind) in kinds.iter().enumerate() {
+        match kind {
+            MenuSlotKind::CraftingGrid => has_grid = true,
+            MenuSlotKind::Result if result.is_none() => result = Some(i),
+            _ => {}
+        }
+    }
+    if has_grid { result } else { None }
+}
+
+/// 配方书里的配方点下去后，原版会把材料摆进合成格并算出结果。
+/// 结果槽一出现东西就用原版「Shift 点击结果槽」把它取出来：
+/// 普通点击摆了一份，取一次；Shift 点击摆满了多份，原版 QuickMove 会连续合到做不动为止。
+fn tick_quick_craft(host: &mut dyn ClientHost, now: u64) {
+    {
+        let mut pending = craft_lock();
+        let Some(start) = *pending else { return };
+        if now.saturating_sub(start) > CRAFT_WAIT_TICKS {
+            *pending = None;
+            return;
+        }
+    }
+    if !screen_is(host, "inventory") {
+        *craft_lock() = None;
+        return;
+    }
+    let Some(menu) = local_menu(host) else {
+        *craft_lock() = None;
+        return;
+    };
+    let Some(result) = craft_result_slot(host, menu) else {
+        *craft_lock() = None;
+        return;
+    };
+    let Some(slot) = menu.slot(host, result) else {
+        *craft_lock() = None;
+        return;
+    };
+    if slot.is_none() {
+        // 原版还在摆放材料 / 服务器回包还没来。
+        return;
+    }
+    // 先结束等待状态，再发这一下 QuickMove，避免下一 tick 重复点。
+    *craft_lock() = None;
+    if menu.click(host, &[MenuClick::QuickMove { slot: result }]) {
+        pickup_sound(host);
+    }
 }
 
 /// 在槽位方框里找指针落点，返回菜单里的槽位下标。
@@ -116,11 +194,39 @@ impl Hooks for BulkTakeMod {
     ) -> Flow {
         // 每次按下都先丢掉上一次没清掉的按住状态，避免旧状态串到下一次点击。
         *lock() = None;
+        let now = TICKS.load(Ordering::Relaxed);
+        let id = event.screen.id;
+        // 配方书快捷合成：抓“左键点在配方书面板上、当前结果槽为空”这一下。
+        // 没点到配方（点了搜索框/翻页/材料不足的配方）时结果槽不会出现东西，不会乱合成；
+        // 下一次点到别处也会立刻取消等待。
+        {
+            let mut pending = craft_lock();
+            let mut armed = false;
+            if id == "inventory" && matches!(event.button, 0) {
+                let [mx, my] = event.screen.mouse;
+                let rect = {
+                    let book = book_lock();
+                    book.as_ref().and_then(|&(r, seen)| {
+                        (now >= seen && now - seen <= BOOK_FRESH_TICKS).then_some(r)
+                    })
+                };
+                if let Some(rect) = rect
+                    && inside_rect(rect, mx, my)
+                    && let Some(menu) = local_menu(host)
+                    && let Some(result) = craft_result_slot(host, menu)
+                    && matches!(menu.slot(host, result), Some(None))
+                {
+                    *pending = Some(now);
+                    armed = true;
+                }
+            }
+            if !armed {
+                *pending = None;
+            }
+        }
         if !matches!(event.button, 0 | 1) {
             return Flow::Continue;
         }
-        let now = TICKS.load(Ordering::Relaxed);
-        let id = event.screen.id;
         if id == "creative" {
             // 只认创造模式“物品/搜索”页的展示格；创造界面里的生存背包、快捷栏不插手。
             if !on_creative_palette(&event.screen) {
@@ -174,8 +280,18 @@ impl Hooks for BulkTakeMod {
         Flow::Continue
     }
 
+    fn recipe_book_render(
+        &self,
+        _host: &dyn ClientHost,
+        event: &mut RecipeBookRenderEvent<'_>,
+    ) {
+        let now = TICKS.load(Ordering::Relaxed);
+        *book_lock() = Some((event.rect, now));
+    }
+
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
         let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
+        tick_quick_craft(host, now);
         let mut guard = lock();
         let Some(hold) = guard.as_mut() else { return };
         if now.wrapping_sub(hold.start) < hold.hold_ticks {
