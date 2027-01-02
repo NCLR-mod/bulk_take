@@ -22,6 +22,148 @@ const HOLD_STACKABLE: u64 = 8;
 const RATE_STEP: u32 = 8;
 const RATE_DIV: u32 = 5;
 
+// The crafting result is not an ordinary storage slot. Every repeated
+// action must be a real native result pickup so ingredients, remainder items
+// and crafting hooks remain authoritative. A held gesture may transfer a
+// whole cursor stack to a real player slot, never drop or manufacture items.
+const CRAFT_INTERVAL:u64=1;
+const CRAFT_STORE_DELAY:u64=6;
+const CRAFT_ACK_TIMEOUT:u64=12;
+const CRAFT_BATCH_CAP:u32=64;
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum AwaitCraft {
+ Take{before:u32,after:u32,sent:u64},
+ Store{slot:usize,before:u32,after:u32,carried:u32,sent:u64},
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum Ack{Complete,Wait,Stop}
+fn craft_ack(p:AwaitCraft,cursor:u32,dest:Option<u32>,now:u64)->Ack{
+ let (sent,complete,unchanged)=match p{
+  AwaitCraft::Take{before,after,sent}=>(sent,cursor==after,cursor==before),
+  AwaitCraft::Store{before,after,carried,sent,..}=>(sent,cursor==0&&dest==Some(after),cursor==carried&&dest==Some(before)),
+ };
+ if complete{Ack::Complete}else if unchanged&&now.saturating_sub(sent)<CRAFT_ACK_TIMEOUT{Ack::Wait}else{Ack::Stop}
+}
+fn craft_target(kinds:&[MenuSlotKind])->Option<usize>{
+ let mut grid=0;let mut result=None;
+ for (i,k) in kinds.iter().enumerate(){match k{
+  MenuSlotKind::CraftingGrid=>grid+=1,
+  MenuSlotKind::Result=>{if result.replace(i).is_some(){return None}},
+  _=>{}
+ }}
+ if matches!(grid,4|9){result}else{None}
+}
+fn can_take_recipe(cursor:u32,output:u32,cap:u32)->bool{
+ output>0&&cursor.checked_add(output).is_some_and(|n|n<=cap)
+}
+/// Choose a merge only if the entire carried stack fits, otherwise an empty
+/// actual player slot. Do not use partial placement, offhand or equipment.
+fn storage_destination(slots:&[(usize,u32,Option<u32>)],carried:u32,cap:u32)->Option<(usize,u32)>{
+ if carried==0||carried>cap{return None}
+ for empty in [false,true]{
+  for &(slot,player_index,prior) in slots{
+   let Some(prior)=prior else{continue};
+   if player_index>=36||(prior==0)!=empty{continue}
+   if prior.checked_add(carried).is_some_and(|n|n<=cap){return Some((slot,prior))}
+  }
+ }
+ None
+}
+struct CraftHold{
+ menu:MenuRef,
+ result:usize,
+ resource:ItemResource,
+ output:u32,
+ start:u64,
+ next:u64,
+ blocked_since:Option<u64>,
+ pending:Option<AwaitCraft>,
+ last_confirmed:Option<u32>,
+ automated:bool,
+}
+static CRAFT_HOLD:Mutex<Option<CraftHold>>=Mutex::new(None);
+fn craft_hold_lock()->std::sync::MutexGuard<'static,Option<CraftHold>>{
+ CRAFT_HOLD.lock().unwrap_or_else(|e|e.into_inner())
+}
+fn stack_capacity(host:&dyn ClientHost,stack:&ItemStack)->Option<u32>{
+ let key=ComponentId::new("minecraft:max_stack_size")?;
+ match ItemResource::of(stack).value(host,&key){
+  Some(Tag::Int(n)) if n>0=>Some(n as u32),
+  Some(_)=>None,
+  None=>host.max_stack_size(stack.item()).filter(|n|*n>0),
+ }
+}
+fn matching_count(stack:Option<ItemStack>,resource:&ItemResource)->Option<u32>{
+ match stack{None=>Some(0),Some(s) if resource.matches(&s)=>Some(s.count()),_=>None}
+}
+fn actual_player_slots(host:&dyn ClientHost,menu:MenuRef,kinds:&[MenuSlotKind],resource:&ItemResource)->Vec<(usize,u32,Option<u32>)>{
+ let mut seen=[false;36];let mut out=Vec::new();
+ for (slot,kind) in kinds.iter().enumerate(){
+  let MenuSlotKind::Player(index)=kind else{continue};
+  if *index>=36||seen[*index as usize]{continue}
+  seen[*index as usize]=true;
+  out.push((slot,*index,menu.slot(host,slot).and_then(|s|matching_count(s,resource))));
+ }
+ out
+}
+fn arm_craft(host:&dyn ClientHost,menu:MenuRef,result:usize,stack:&ItemStack,now:u64)->Option<CraftHold>{
+ let resource=ItemResource::of(stack);let cursor=matching_count(menu.carried(host)?,&resource)?;
+ let cap=stack_capacity(host,stack)?.min(CRAFT_BATCH_CAP);
+ if !can_take_recipe(cursor,stack.count(),cap){return None}
+ Some(CraftHold{menu,result,resource,output:stack.count(),start:now,next:now,blocked_since:None,pending:None,last_confirmed:None,automated:false})
+}
+fn poll_craft_hold(host:&mut dyn ClientHost,now:u64,hold:&mut CraftHold)->bool{
+ if !screen_is(host,"inventory")||local_menu(host)!=Some(hold.menu){return false}
+ let menu=hold.menu;
+ let Some(kinds)=menu.slot_kinds(host)else{return false};
+ if craft_target(&kinds)!=Some(hold.result){return false}
+ let Some(rect)=menu.slot_boxes(host).and_then(|b|b.get(hold.result).copied().flatten())else{return false};
+ let [x,y]=host.cursor();if !inside_rect(rect,x,y){return false}
+ let Some(carried)=menu.carried(host)else{return false};
+ let Some(cursor)=matching_count(carried.clone(),&hold.resource)else{return false};
+ if let Some(pending)=hold.pending{
+  let dest=match pending{AwaitCraft::Store{slot,..}=>menu.slot(host,slot).and_then(|s|matching_count(s,&hold.resource)),_=>None};
+  match craft_ack(pending,cursor,dest,now){
+   Ack::Wait=>return true,
+   Ack::Stop=>return false,
+   Ack::Complete=>{hold.pending=None;hold.last_confirmed=Some(cursor);hold.automated=true;}
+  }
+ }
+ if hold.last_confirmed.is_some_and(|n|n!=cursor){return false}
+ if now.saturating_sub(hold.start)<HOLD_STACKABLE||now<hold.next{return true}
+ let Some(result)=menu.slot(host,hold.result)else{return false};
+ if result.as_ref().is_some_and(|s|!hold.resource.matches(s)||s.count()!=hold.output){return false}
+ if let Some(stack)=result.as_ref(){
+  let Some(cap)=stack_capacity(host,stack).map(|n|n.min(CRAFT_BATCH_CAP))else{return false};
+  if can_take_recipe(cursor,stack.count(),cap){
+   hold.blocked_since=None;
+   if !menu.click(host,&[MenuClick::Pickup{slot:Some(hold.result),button:MouseButton::Left}]){return false}
+   hold.pending=Some(AwaitCraft::Take{before:cursor,after:cursor+stack.count(),sent:now});
+   hold.next=now.saturating_add(CRAFT_INTERVAL);
+   pickup_sound(host);
+   return true
+  }
+ }else if !hold.automated{return false}
+ // Keep holding past a full (or final partial) batch to stow the whole
+ // cursor in a verified inventory slot. Releasing during the short pause
+ // leaves the batch on the cursor for ordinary long-press behavior.
+ let Some(stack)=carried.as_ref()else{return false};
+ let Some(cap)=stack_capacity(host,stack)else{return false};
+ let blocked=*hold.blocked_since.get_or_insert(now);
+ if now.saturating_sub(blocked)<CRAFT_STORE_DELAY{return true}
+ let slots=actual_player_slots(host,menu,&kinds,&hold.resource);
+ let Some((slot,before))=storage_destination(&slots,cursor,cap)else{return false};
+ if !menu.click(host,&[MenuClick::Pickup{slot:Some(slot),button:MouseButton::Left}]){return false}
+ hold.pending=Some(AwaitCraft::Store{slot,before,after:before+cursor,carried:cursor,sent:now});
+ hold.blocked_since=None;hold.next=now.saturating_add(CRAFT_INTERVAL);
+ pickup_sound(host);true
+}
+fn tick_craft_hold(host:&mut dyn ClientHost,now:u64){
+ let Some(mut hold)=craft_hold_lock().take()else{return};
+ if poll_craft_hold(host,now,&mut hold){*craft_hold_lock()=Some(hold);}
+}
+
 /// 一次按住。
 struct Hold {
     /// 容器界面：要取整叠的槽位下标。
@@ -194,6 +336,7 @@ impl Hooks for BulkTakeMod {
     ) -> Flow {
         // 每次按下都先丢掉上一次没清掉的按住状态，避免旧状态串到下一次点击。
         *lock() = None;
+        *craft_hold_lock()=None;
         let now = TICKS.load(Ordering::Relaxed);
         let id = event.screen.id;
         // 配方书快捷合成：抓“左键点在配方书面板上、当前结果槽为空”这一下。
@@ -256,6 +399,13 @@ impl Hooks for BulkTakeMod {
         let Some(slot) = hit(&boxes, mx, my) else { return Flow::Continue };
         // 空格子或单件物品没有“整叠”可取，直接走原版点击。
         let Some(Some(stack)) = menu.slot(host, slot) else { return Flow::Continue };
+        if menu.slot_kinds(host).and_then(|k|craft_target(&k))==Some(slot){
+            *craft_lock()=None;
+            if event.button==0{*craft_hold_lock()=arm_craft(host,menu,slot,&stack,now);}
+            // Short click remains native; only an actual sustained press
+            // reaches the bounded recipe state machine.
+            return Flow::Continue;
+        }
         if host.max_stack_size(stack.item()).unwrap_or(64) <= 1 {
             return Flow::Continue;
         }
@@ -277,8 +427,11 @@ impl Hooks for BulkTakeMod {
     ) -> Flow {
         // 抬手就结束这次按住；短按完全交给原版。
         *lock() = None;
+        *craft_hold_lock()=None;
         Flow::Continue
     }
+
+    fn client_level_unload(&self,_:&mut dyn ClientHost,_:&mut ClientLevelUnloadEvent<'_>){*craft_hold_lock()=None;}
 
     fn recipe_book_render(
         &self,
@@ -292,6 +445,7 @@ impl Hooks for BulkTakeMod {
     fn client_tick_post(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPostEvent) {
         let now = TICKS.fetch_add(1, Ordering::Relaxed) + 1;
         tick_quick_craft(host, now);
+        tick_craft_hold(host,now);
         let mut guard = lock();
         let Some(hold) = guard.as_mut() else { return };
         if now.wrapping_sub(hold.start) < hold.hold_ticks {
@@ -327,4 +481,42 @@ impl Hooks for BulkTakeMod {
         let _ = host.give(item, step);
         pickup_sound(host);
     }
+}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]fn only_real_unique_two_or_three_square_result(){
+  for grid in [4,9]{let mut k=vec![MenuSlotKind::Result];k.extend((0..grid).map(|_|MenuSlotKind::CraftingGrid));k.extend((0..36).map(MenuSlotKind::Player));assert_eq!(craft_target(&k),Some(0));}
+  assert_eq!(craft_target(&[MenuSlotKind::Input,MenuSlotKind::Result]),None);
+  let mut k=vec![MenuSlotKind::Result,MenuSlotKind::Result];k.extend((0..4).map(|_|MenuSlotKind::CraftingGrid));assert_eq!(craft_target(&k),None);
+ }
+ #[test]fn only_whole_recipe_fits_cursor(){
+  assert!(can_take_recipe(60,4,64));assert!(!can_take_recipe(61,4,64));assert!(!can_take_recipe(64,1,64));
+  assert!(can_take_recipe(0,1,1));assert!(!can_take_recipe(1,1,1));assert!(!can_take_recipe(0,0,64));
+ }
+ #[test]fn stow_whole_stack_only_merge_then_empty_never_equipment(){
+  let slots=[(1,36,Some(0)),(5,0,Some(63)),(6,1,Some(0)),(7,2,Some(20)),(8,3,None)];
+  assert_eq!(storage_destination(&slots,40,64),Some((7,20)));
+  assert_eq!(storage_destination(&slots,64,64),Some((6,0)));
+  assert_eq!(storage_destination(&[(1,40,Some(0)),(2,0,Some(63)),(3,1,None)],64,64),None);
+  assert_eq!(storage_destination(&[(2,0,Some(60))],5,64),None);
+ }
+ #[test]fn no_resend_without_observed_cursor_or_destination_change(){
+  let take=AwaitCraft::Take{before:4,after:8,sent:100};
+  assert_eq!(craft_ack(take,4,None,101),Ack::Wait);assert_eq!(craft_ack(take,8,None,101),Ack::Complete);
+  assert_eq!(craft_ack(take,4,None,112),Ack::Stop);assert_eq!(craft_ack(take,12,None,103),Ack::Stop);
+  let stow=AwaitCraft::Store{slot:5,before:20,after:64,carried:44,sent:200};
+  assert_eq!(craft_ack(stow,44,Some(20),201),Ack::Wait);assert_eq!(craft_ack(stow,0,Some(64),201),Ack::Complete);
+  assert_eq!(craft_ack(stow,0,Some(20),201),Ack::Stop);assert_eq!(craft_ack(stow,44,Some(64),201),Ack::Stop);
+ }
+ #[test]fn bounded_repeated_batches_conserve_recipe_outputs(){
+  let mut ingredients=40;let mut cursor=0;let mut delivered=0;
+  while ingredients>0{
+   if can_take_recipe(cursor,4,64){ingredients-=1;cursor+=4;}
+   else{assert_eq!(storage_destination(&[(9,0,Some(0))],cursor,64),Some((9,0)));delivered+=cursor;cursor=0;}
+   assert_eq!(ingredients*4+cursor+delivered,160);
+  }
+  assert_eq!(delivered+cursor,160);assert!(cursor<=64);
+ }
 }
